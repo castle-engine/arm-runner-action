@@ -320,8 +320,19 @@ runs:
         linux32=""
         native_arm="${{ steps.qemu_wrapper.outputs.native_arm }}"
         if [ "${native_arm}" = "yes" ] || [ "${native_arm}" = "unavailable" ]; then
-            # ELF class of the image: 01 for 32 bits, 02 for 64 bits.
-            elf_class=$(sudo od -An -tx1 -j4 -N1 "${{ steps.mount_image.outputs.mount }}/usr/bin/true" 2>/dev/null | tr -d ' \n' || true)
+            # ELF class of the image: 01 for 32 bits, 02 for 64 bits. Read it
+            # from a regular file (not a symlink, which could point to the host).
+            elf_class=""
+            for elf_path in /usr/bin/true /bin/true /usr/bin/env /bin/busybox /usr/bin/busybox /bin/sh; do
+                elf_file="${{ steps.mount_image.outputs.mount }}${elf_path}"
+                if [ -f "${elf_file}" ] && [ ! -L "${elf_file}" ]; then
+                    elf_class=$(sudo od -An -tx1 -j4 -N1 "${elf_file}" 2>/dev/null | tr -d ' \n' || true)
+                    [ -n "${elf_class}" ] && break
+                fi
+            done
+            if [ "${elf_class}" != "01" ] && [ "${elf_class}" != "02" ]; then
+                echo "::warning::Could not determine if the image is 32 or 64 bits, not changing the personality for native_arm32"
+            fi
             if [ "${elf_class}" = "01" ]; then
                 if [ "${native_arm}" = "yes" ]; then
                     linux32="setarch linux32"
