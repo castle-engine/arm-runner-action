@@ -30,3 +30,15 @@ jobs:
         commands: |
             echo "Running on ARM host"
             test `uname -m` = 'armv7l'
+  armv7l-native-auto:
+    runs-on: ubuntu-24.04-arm
+    steps:
+    - uses: actions/checkout@v6
+    - uses: ./ # pguyot/arm-runner-action@HEAD
+      with:
+        native_arm32: auto
+        commands: |
+            echo "Running on ARM host, uname -m is `uname -m`"
+            # armv8l if the host runs 32-bit arm natively, armv6l with qemu
+            case `uname -m` in armv8l|armv6l) ;; *) exit 1;; esac
+            test `getconf LONG_BIT` = '32'

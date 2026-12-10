@@ -21,6 +21,10 @@ inputs:
     description: 'Path to cpu info file to be mounted on /proc/cpuinfo'
     required: false
     default: ''
+  native_arm32:
+    description: 'On aarch64 hosts, run 32-bit (arm) images natively instead of with qemu: no, yes or auto'
+    required: false
+    default: 'no'
   commands:
     description: 'Commands to run in the image, executed with /bin/sh'
     required: true
@@ -128,6 +132,7 @@ runs:
         fi
       shell: bash
     - name: Install qemu wrapper
+      id: qemu_wrapper
       shell: bash
       run: |
         case "${{ inputs.debug }}" in
@@ -171,6 +176,42 @@ runs:
             register_aarch64=yes
         ;;
         esac
+        native_arm=no
+        if [ "$(uname -m)" = "aarch64" ]; then
+            case "${{ inputs.native_arm32 }}" in
+            yes|auto)
+                # Remove the host's qemu-arm handler, if any, so that the
+                # probe below and the image run on the CPU itself.
+                sudo update-binfmts --unimport qemu-arm || echo "warning: could not unimport qemu-arm"
+                # Minimal static 32-bit arm program that calls exit(0).
+                probe=$(mktemp)
+                printf '\x7f\x45\x4c\x46\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x28\x00\x01\x00\x00\x00\x54\x00\x01\x00\x34\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x05\x34\x00\x20\x00\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x01\x00\x60\x00\x00\x00\x60\x00\x00\x00\x05\x00\x00\x00\x00\x10\x00\x00\x00\x00\xa0\xe3\x01\x70\xa0\xe3\x00\x00\x00\xef' > "${probe}"
+                chmod +x "${probe}"
+                if "${probe}"; then
+                    echo "This host runs 32-bit arm natively, not registering qemu-arm"
+                    register_arm=no
+                    native_arm=yes
+                elif [ "${{ inputs.native_arm32 }}" = "yes" ]; then
+                    echo "::error::native_arm32 is yes but this host cannot run 32-bit arm binaries natively"
+                    sudo update-binfmts --import qemu-arm || echo "warning: could not import qemu-arm"
+                    exit 1
+                else
+                    echo "This host cannot run 32-bit arm natively, using qemu-arm"
+                    sudo update-binfmts --import qemu-arm || echo "warning: could not import qemu-arm"
+                fi
+                rm -f "${probe}"
+            ;;
+            no|"")
+            ;;
+            *)
+                echo "::error::Invalid native_arm32 value: ${{ inputs.native_arm32 }} (expected no, yes or auto)"
+                exit 1
+            ;;
+            esac
+        fi
+        echo "register_arm=${register_arm}" >> "${GITHUB_OUTPUT}"
+        echo "register_aarch64=${register_aarch64}" >> "${GITHUB_OUTPUT}"
+        echo "native_arm=${native_arm}" >> "${GITHUB_OUTPUT}"
         if [ "${register_arm}" = "yes" ]; then
             sudo gcc -static ${GITHUB_ACTION_PATH}/qemu-wrapper.c -DQEMU_CPU=${arm_cpu} -O3 -s -o /usr/bin/qemu-arm-static0
             sudo update-binfmts --unimport qemu-arm || echo "warning: could not unimport qemu-arm"
@@ -249,18 +290,24 @@ runs:
         else
             user_opt=""
         fi
+        # With native_arm32, report armv8l rather than aarch64 in 32-bit images.
+        if [ "${{ steps.qemu_wrapper.outputs.native_arm }}" = "yes" ]; then
+            linux32="setarch linux32"
+        else
+            linux32=""
+        fi
         shell_package=${{ inputs.shell_package }}
         [ -x ${{ steps.mount_image.outputs.mount }}/${shell} ] || \
-        shell_path=$(sudo chroot ${{ steps.mount_image.outputs.mount }} /bin/sh -c "command -v ${shell}") || \
+        shell_path=$(sudo ${linux32} chroot ${{ steps.mount_image.outputs.mount }} /bin/sh -c "command -v ${shell}") || \
         case ${shell} in
         bash|sh)
             :
         ;;
         *)
-            sudo chroot ${{ steps.mount_image.outputs.mount }} sudo apt-get install -y ${shell_package:-${shell##*/}}
+            sudo ${linux32} chroot ${{ steps.mount_image.outputs.mount }} sudo apt-get install -y ${shell_package:-${shell##*/}}
         ;;
         esac
-        shell_path=${shell_path:-$(sudo chroot ${{ steps.mount_image.outputs.mount }} /bin/sh -c "command -v ${shell}")}
+        shell_path=${shell_path:-$(sudo ${linux32} chroot ${{ steps.mount_image.outputs.mount }} /bin/sh -c "command -v ${shell}")}
         sudo mkdir -p $(dirname ${{ steps.mount_image.outputs.mount }}${repository_path})
         case ${{ inputs.bind_mount_repository }} in
         yes|true)
@@ -312,9 +359,9 @@ runs:
         ARM_RUNNER_INPUT_COMMANDS_EOF
         if [ "${{ inputs.use_systemd_nspawn }}x" != "x" -a "${{ inputs.use_systemd_nspawn }}x" != "nox" ]; then
             sudo apt-get install -y systemd-container
-            sudo -E systemd-nspawn ${user_opt} -q -a --bind=${script_dir}:${chroot_script_dir} -D ${{ steps.mount_image.outputs.mount }} ${{ inputs.systemd_nspawn_options }} ${shell_path} ${shell_opts} ${chroot_script_dir}/commands.sh
+            sudo -E ${linux32} systemd-nspawn ${user_opt} -q -a --bind=${script_dir}:${chroot_script_dir} -D ${{ steps.mount_image.outputs.mount }} ${{ inputs.systemd_nspawn_options }} ${shell_path} ${shell_opts} ${chroot_script_dir}/commands.sh
         else
-            sudo -E chroot ${user_opt} ${{ steps.mount_image.outputs.mount }} ${shell_path} ${shell_opts} ${chroot_script_dir}/commands.sh
+            sudo -E ${linux32} chroot ${user_opt} ${{ steps.mount_image.outputs.mount }} ${shell_path} ${shell_opts} ${chroot_script_dir}/commands.sh
         fi
         rc=$?
         [ -f ${script_dir}/github_env.sh ] && \
@@ -369,20 +416,11 @@ runs:
       if: always()
       shell: bash
       run: |
-        case "$(uname -m)" in
-        aarch64)
-            register_arm=yes
-            register_aarch64=no
-        ;;
-        armv6l|armv7l)
-            register_arm=no
-            register_aarch64=no
-        ;;
-        *)
-            register_arm=yes
-            register_aarch64=yes
-        ;;
-        esac
+        register_arm="${{ steps.qemu_wrapper.outputs.register_arm }}"
+        register_aarch64="${{ steps.qemu_wrapper.outputs.register_aarch64 }}"
+        if [ "${{ steps.qemu_wrapper.outputs.native_arm }}" = "yes" ]; then
+            sudo update-binfmts --import qemu-arm || echo "warning: could not import qemu-arm"
+        fi
         if [ "${register_arm}" = "yes" ]; then
             sudo update-binfmts --package arm-runner-action --remove arm-runner-action-qemu-arm /usr/bin/qemu-arm-static0
             sudo update-binfmts --package arm-runner-action --remove arm-runner-action-qemu-arm1 /usr/bin/qemu-arm-static0

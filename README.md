@@ -234,6 +234,28 @@ your own version of qemu-user-arm/aarch64, this option will not override
 example, Raspberry Pi 4 should use `max:cortex-a72` with a 64-bit image, and
 Raspberry Pi 5 should use `cortex-a76` with a 64-bit image.
 
+#### `native_arm32`
+
+On aarch64 hosts (e.g. `ubuntu-24.04-arm` runners), whether to run 32 bits
+(arm) images natively instead of with qemu. 64 bits images always run natively
+on these hosts.
+
+- `no` (default): use qemu, as on other hosts.
+- `auto`: run natively if the host CPU and kernel can execute 32 bits arm
+  binaries (the action checks this with a tiny test program), otherwise use
+  qemu.
+- `yes`: run natively, and fail if the host cannot execute 32 bits arm
+  binaries.
+
+Running natively is much faster, but it is not an emulation of a specific CPU:
+- the `cpu` option is ignored for 32 bits images;
+- `uname -m` reports `armv8l` (not `armv6l` or `armv7l`);
+- code runs on an ARMv8 CPU in 32 bits mode, so instructions that an older
+  Raspberry Pi does not support are not caught.
+
+Not all aarch64 hosts can execute 32 bits binaries: some CPUs are 64 bits only,
+and a Raspberry Pi 5 kernel with 16K pages cannot either.
+
 #### `optimize_image`
 
 Zero-fill unused filesystem blocks and shrink root filesystem during final clean-up, to make any later
