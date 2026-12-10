@@ -182,13 +182,31 @@ runs:
         # arm runs natively) or unavailable (requested, but this host needs
         # qemu-arm for 32-bit arm).
         native_arm=no
-        arm32_handler_active() {
-            # Is a binfmt_misc handler for 32-bit little-endian arm ELF enabled?
-            local f
+        binfmt_handler_for() {
+            # Print the name of an enabled binfmt_misc handler that matches
+            # file $1, comparing offset, magic and mask like the kernel does.
+            # Extension handlers are ignored: the probe's path has no dot.
+            local f file_hex offset magic mask i b g m
+            file_hex=$(od -An -tx1 -v -N 256 "$1" | tr -d ' \n')
+            while [ "${#file_hex}" -lt 512 ]; do file_hex="${file_hex}00"; done
             for f in /proc/sys/fs/binfmt_misc/*; do
                 case "${f##*/}" in register|status) continue;; esac
                 [ "$(head -n 1 "${f}" 2>/dev/null)" = "enabled" ] || continue
-                sed -n 's/^magic //p' "${f}" | grep -q '^7f454c4601.\{26\}2800' && return 0
+                magic=$(sed -n 's/^magic //p' "${f}")
+                [ -n "${magic}" ] || continue
+                offset=$(sed -n 's/^offset //p' "${f}")
+                offset=${offset:-0}
+                mask=$(sed -n 's/^mask //p' "${f}")
+                [ $(( offset * 2 + ${#magic} )) -le "${#file_hex}" ] || continue
+                for (( i = 0; i < ${#magic}; i += 2 )); do
+                    b=$(( 16#${file_hex:offset * 2 + i:2} ))
+                    g=$(( 16#${magic:i:2} ))
+                    m=${mask:i:2}
+                    m=$(( 16#${m:-ff} ))
+                    [ $(( b & m )) -eq $(( g & m )) ] || continue 2
+                done
+                echo "${f##*/}"
+                return 0
             done
             return 1
         }
@@ -200,23 +218,21 @@ runs:
                 # Remove the host's qemu-arm handler, if any, so that the
                 # probe below and the image run on the CPU itself.
                 sudo update-binfmts --unimport qemu-arm || echo "warning: could not unimport qemu-arm"
-                if arm32_handler_active; then
-                    echo "A binfmt handler for 32-bit arm is still enabled, cannot check native support"
+                # Minimal static 32-bit arm program that calls exit(0).
+                probe=$(mktemp /tmp/arm-runner-probe-XXXXXX)
+                printf '\x7f\x45\x4c\x46\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x28\x00\x01\x00\x00\x00\x54\x00\x01\x00\x34\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x05\x34\x00\x20\x00\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x01\x00\x60\x00\x00\x00\x60\x00\x00\x00\x05\x00\x00\x00\x00\x10\x00\x00\x00\x00\xa0\xe3\x01\x70\xa0\xe3\x00\x00\x00\xef' > "${probe}"
+                chmod +x "${probe}"
+                if handler=$(binfmt_handler_for "${probe}"); then
+                    echo "binfmt handler ${handler} would run 32-bit arm binaries, cannot check native support"
                     native_arm=unavailable
+                elif "${probe}"; then
+                    echo "This host runs 32-bit arm natively, not registering qemu-arm"
+                    register_arm=no
+                    native_arm=yes
                 else
-                    # Minimal static 32-bit arm program that calls exit(0).
-                    probe=$(mktemp)
-                    printf '\x7f\x45\x4c\x46\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x28\x00\x01\x00\x00\x00\x54\x00\x01\x00\x34\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x05\x34\x00\x20\x00\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x01\x00\x60\x00\x00\x00\x60\x00\x00\x00\x05\x00\x00\x00\x00\x10\x00\x00\x00\x00\xa0\xe3\x01\x70\xa0\xe3\x00\x00\x00\xef' > "${probe}"
-                    chmod +x "${probe}"
-                    if "${probe}"; then
-                        echo "This host runs 32-bit arm natively, not registering qemu-arm"
-                        register_arm=no
-                        native_arm=yes
-                    else
-                        native_arm=unavailable
-                    fi
-                    rm -f "${probe}"
+                    native_arm=unavailable
                 fi
+                rm -f "${probe}"
                 if [ "${native_arm}" = "unavailable" ]; then
                     echo "This host cannot run 32-bit arm natively, using qemu-arm for 32-bit images"
                     sudo update-binfmts --import qemu-arm || echo "warning: could not import qemu-arm"
@@ -326,8 +342,13 @@ runs:
             for elf_path in /usr/bin/true /bin/true /usr/bin/env /bin/busybox /usr/bin/busybox /bin/sh; do
                 elf_file="${{ steps.mount_image.outputs.mount }}${elf_path}"
                 if [ -f "${elf_file}" ] && [ ! -L "${elf_file}" ]; then
-                    elf_class=$(sudo od -An -tx1 -j4 -N1 "${elf_file}" 2>/dev/null | tr -d ' \n' || true)
-                    [ -n "${elf_class}" ] && break
+                    elf_header=$(sudo od -An -tx1 -N5 "${elf_file}" 2>/dev/null | tr -d ' \n' || true)
+                    case "${elf_header}" in
+                    7f454c4601|7f454c4602)
+                        elf_class=${elf_header:8:2}
+                        break
+                    ;;
+                    esac
                 fi
             done
             if [ "${elf_class}" != "01" ] && [ "${elf_class}" != "02" ]; then
