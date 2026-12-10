@@ -257,6 +257,9 @@ Running natively is much faster, but it is not an emulation of a specific CPU:
 Not all aarch64 hosts can execute 32 bits binaries: some CPUs are 64 bits only,
 and a Raspberry Pi 5 kernel with 16K pages cannot either.
 
+GitHub's `ubuntu-24.04-arm` runners are a mix of CPUs: most run 32 bits arm
+natively, some do not. With these runners, use `auto` rather than `yes`.
+
 #### `optimize_image`
 
 Zero-fill unused filesystem blocks and shrink root filesystem during final clean-up, to make any later

@@ -34,6 +34,8 @@ jobs:
     runs-on: ubuntu-24.04-arm
     steps:
     - uses: actions/checkout@v6
+    # ubuntu-24.04-arm runners do not all support 32-bit arm: show the CPU
+    - run: lscpu
     - uses: ./ # pguyot/arm-runner-action@HEAD
       with:
         native_arm32: auto
@@ -41,17 +43,6 @@ jobs:
             echo "Running on ARM host, uname -m is `uname -m`"
             # armv8l if the host runs 32-bit arm natively, armv6l with qemu
             case `uname -m` in armv8l|armv6l) ;; *) exit 1;; esac
-            test `getconf LONG_BIT` = '32'
-  armv7l-native-yes:
-    runs-on: ubuntu-24.04-arm
-    steps:
-    - uses: actions/checkout@v6
-    - uses: ./ # pguyot/arm-runner-action@HEAD
-      with:
-        native_arm32: yes
-        commands: |
-            echo "Running on ARM host, uname -m is `uname -m`"
-            test `uname -m` = 'armv8l'
             test `getconf LONG_BIT` = '32'
   aarch64-native-yes:
     runs-on: ubuntu-24.04-arm
