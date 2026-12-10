@@ -244,10 +244,11 @@ on these hosts.
 - `auto`: run natively if the host CPU and kernel can execute 32 bits arm
   binaries (the action checks this with a tiny test program), otherwise use
   qemu.
-- `yes`: run natively, and fail if the host cannot execute 32 bits arm
-  binaries.
+- `yes`: run natively, and fail if the image is 32 bits and the host cannot
+  execute 32 bits arm binaries.
 
 Running natively is much faster, but it is not an emulation of a specific CPU:
+
 - the `cpu` option is ignored for 32 bits images;
 - `uname -m` reports `armv8l` (not `armv6l` or `armv7l`);
 - code runs on an ARMv8 CPU in 32 bits mode, so instructions that an older

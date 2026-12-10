@@ -134,6 +134,8 @@ runs:
     - name: Install qemu wrapper
       id: qemu_wrapper
       shell: bash
+      env:
+        NATIVE_ARM32: ${{ inputs.native_arm32 }}
       run: |
         case "${{ inputs.debug }}" in
             yes|true) set -x;;
@@ -176,35 +178,54 @@ runs:
             register_aarch64=yes
         ;;
         esac
+        # native_arm: no (not requested or not an aarch64 host), yes (32-bit
+        # arm runs natively) or unavailable (requested, but this host needs
+        # qemu-arm for 32-bit arm).
         native_arm=no
+        arm32_handler_active() {
+            # Is a binfmt_misc handler for 32-bit little-endian arm ELF enabled?
+            local f
+            for f in /proc/sys/fs/binfmt_misc/*; do
+                case "${f##*/}" in register|status) continue;; esac
+                [ "$(head -n 1 "${f}" 2>/dev/null)" = "enabled" ] || continue
+                sed -n 's/^magic //p' "${f}" | grep -q '^7f454c4601.\{26\}2800' && return 0
+            done
+            return 1
+        }
         if [ "$(uname -m)" = "aarch64" ]; then
-            case "${{ inputs.native_arm32 }}" in
+            case "${NATIVE_ARM32}" in
             yes|auto)
+                # Put back the host's qemu-arm handler if this step fails.
+                trap 'sudo update-binfmts --import qemu-arm || echo "warning: could not import qemu-arm"' EXIT
                 # Remove the host's qemu-arm handler, if any, so that the
                 # probe below and the image run on the CPU itself.
                 sudo update-binfmts --unimport qemu-arm || echo "warning: could not unimport qemu-arm"
-                # Minimal static 32-bit arm program that calls exit(0).
-                probe=$(mktemp)
-                printf '\x7f\x45\x4c\x46\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x28\x00\x01\x00\x00\x00\x54\x00\x01\x00\x34\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x05\x34\x00\x20\x00\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x01\x00\x60\x00\x00\x00\x60\x00\x00\x00\x05\x00\x00\x00\x00\x10\x00\x00\x00\x00\xa0\xe3\x01\x70\xa0\xe3\x00\x00\x00\xef' > "${probe}"
-                chmod +x "${probe}"
-                if "${probe}"; then
-                    echo "This host runs 32-bit arm natively, not registering qemu-arm"
-                    register_arm=no
-                    native_arm=yes
-                elif [ "${{ inputs.native_arm32 }}" = "yes" ]; then
-                    echo "::error::native_arm32 is yes but this host cannot run 32-bit arm binaries natively"
-                    sudo update-binfmts --import qemu-arm || echo "warning: could not import qemu-arm"
-                    exit 1
+                if arm32_handler_active; then
+                    echo "A binfmt handler for 32-bit arm is still enabled, cannot check native support"
+                    native_arm=unavailable
                 else
-                    echo "This host cannot run 32-bit arm natively, using qemu-arm"
+                    # Minimal static 32-bit arm program that calls exit(0).
+                    probe=$(mktemp)
+                    printf '\x7f\x45\x4c\x46\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x28\x00\x01\x00\x00\x00\x54\x00\x01\x00\x34\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x05\x34\x00\x20\x00\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x01\x00\x60\x00\x00\x00\x60\x00\x00\x00\x05\x00\x00\x00\x00\x10\x00\x00\x00\x00\xa0\xe3\x01\x70\xa0\xe3\x00\x00\x00\xef' > "${probe}"
+                    chmod +x "${probe}"
+                    if "${probe}"; then
+                        echo "This host runs 32-bit arm natively, not registering qemu-arm"
+                        register_arm=no
+                        native_arm=yes
+                    else
+                        native_arm=unavailable
+                    fi
+                    rm -f "${probe}"
+                fi
+                if [ "${native_arm}" = "unavailable" ]; then
+                    echo "This host cannot run 32-bit arm natively, using qemu-arm for 32-bit images"
                     sudo update-binfmts --import qemu-arm || echo "warning: could not import qemu-arm"
                 fi
-                rm -f "${probe}"
             ;;
-            no|"")
+            no)
             ;;
             *)
-                echo "::error::Invalid native_arm32 value: ${{ inputs.native_arm32 }} (expected no, yes or auto)"
+                echo "::error::Invalid native_arm32 value: ${NATIVE_ARM32} (expected no, yes or auto)"
                 exit 1
             ;;
             esac
@@ -212,6 +233,8 @@ runs:
         echo "register_arm=${register_arm}" >> "${GITHUB_OUTPUT}"
         echo "register_aarch64=${register_aarch64}" >> "${GITHUB_OUTPUT}"
         echo "native_arm=${native_arm}" >> "${GITHUB_OUTPUT}"
+        # From here, the Restore qemu wrapper step restores qemu-arm.
+        trap - EXIT
         if [ "${register_arm}" = "yes" ]; then
             sudo gcc -static ${GITHUB_ACTION_PATH}/qemu-wrapper.c -DQEMU_CPU=${arm_cpu} -O3 -s -o /usr/bin/qemu-arm-static0
             sudo update-binfmts --unimport qemu-arm || echo "warning: could not unimport qemu-arm"
@@ -251,6 +274,8 @@ runs:
       shell: bash
     - name: Run commands
       id: runcmd
+      env:
+        NATIVE_ARM32: ${{ inputs.native_arm32 }}
       run: |
         case "${{ inputs.debug }}" in
         yes|true)
@@ -290,11 +315,21 @@ runs:
         else
             user_opt=""
         fi
-        # With native_arm32, report armv8l rather than aarch64 in 32-bit images.
-        if [ "${{ steps.qemu_wrapper.outputs.native_arm }}" = "yes" ]; then
-            linux32="setarch linux32"
-        else
-            linux32=""
+        # With native_arm32, run 32-bit images with the linux32 personality,
+        # so that uname -m reports armv8l rather than aarch64.
+        linux32=""
+        native_arm="${{ steps.qemu_wrapper.outputs.native_arm }}"
+        if [ "${native_arm}" = "yes" ] || [ "${native_arm}" = "unavailable" ]; then
+            # ELF class of the image: 01 for 32 bits, 02 for 64 bits.
+            elf_class=$(sudo od -An -tx1 -j4 -N1 "${{ steps.mount_image.outputs.mount }}/usr/bin/true" 2>/dev/null | tr -d ' \n' || true)
+            if [ "${elf_class}" = "01" ]; then
+                if [ "${native_arm}" = "yes" ]; then
+                    linux32="setarch linux32"
+                elif [ "${NATIVE_ARM32}" = "yes" ]; then
+                    echo "::error::native_arm32 is yes but this host cannot run 32-bit arm binaries natively"
+                    exit 1
+                fi
+            fi
         fi
         shell_package=${{ inputs.shell_package }}
         [ -x ${{ steps.mount_image.outputs.mount }}/${shell} ] || \
