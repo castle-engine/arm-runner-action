@@ -1,0 +1,32 @@
+name: Test arm-32-probe
+# Checks that arm-32-probe/probe, used by action.yml, is built from
+# arm-32-probe/probe.s and runs as a 32-bit Arm program that exits with 0.
+on:
+  push:
+    branches:
+      - 'main'
+    paths:
+      - 'arm-32-probe/**'
+      - '.github/workflows/test-arm-32-probe.yml'
+  pull_request:
+    paths:
+      - 'arm-32-probe/**'
+      - '.github/workflows/test-arm-32-probe.yml'
+  workflow_dispatch:
+
+jobs:
+  arm-32-probe:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v6
+    - name: Install GNU binutils for Arm and qemu
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y binutils-arm-linux-gnueabi qemu-user
+    - name: Rebuild the probe and compare it with the committed file
+      run: make -C arm-32-probe check
+    - name: Run the probe with qemu
+      run: |
+        file arm-32-probe/probe
+        qemu-arm arm-32-probe/probe
+        echo "probe exited with $?"
