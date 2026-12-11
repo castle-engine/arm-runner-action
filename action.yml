@@ -21,6 +21,10 @@ inputs:
     description: 'Path to cpu info file to be mounted on /proc/cpuinfo'
     required: false
     default: ''
+  native_arm32:
+    description: 'On aarch64 hosts, run 32-bit (arm) images natively instead of with qemu: no, yes or auto'
+    required: false
+    default: 'no'
   commands:
     description: 'Commands to run in the image, executed with /bin/sh'
     required: true
@@ -128,7 +132,10 @@ runs:
         fi
       shell: bash
     - name: Install qemu wrapper
+      id: qemu_wrapper
       shell: bash
+      env:
+        NATIVE_ARM32: ${{ inputs.native_arm32 }}
       run: |
         case "${{ inputs.debug }}" in
             yes|true) set -x;;
@@ -171,6 +178,83 @@ runs:
             register_aarch64=yes
         ;;
         esac
+        # native_arm: no (not requested or not an aarch64 host), yes (32-bit
+        # arm runs natively) or unavailable (requested, but this host needs
+        # qemu-arm for 32-bit arm).
+        native_arm=no
+        binfmt_handler_for() {
+            # Print the name of an enabled binfmt_misc handler that matches
+            # file $1, comparing offset, magic and mask like the kernel does.
+            # Extension handlers are ignored: the probe's path has no dot.
+            local f file_hex offset magic mask i b g m
+            file_hex=$(od -An -tx1 -v -N 256 "$1" | tr -d ' \n')
+            while [ "${#file_hex}" -lt 512 ]; do file_hex="${file_hex}00"; done
+            for f in /proc/sys/fs/binfmt_misc/*; do
+                case "${f##*/}" in register|status) continue;; esac
+                [ "$(head -n 1 "${f}" 2>/dev/null)" = "enabled" ] || continue
+                magic=$(sed -n 's/^magic //p' "${f}")
+                [ -n "${magic}" ] || continue
+                offset=$(sed -n 's/^offset //p' "${f}")
+                offset=${offset:-0}
+                mask=$(sed -n 's/^mask //p' "${f}")
+                [ $(( offset * 2 + ${#magic} )) -le "${#file_hex}" ] || continue
+                for (( i = 0; i < ${#magic}; i += 2 )); do
+                    b=$(( 16#${file_hex:offset * 2 + i:2} ))
+                    g=$(( 16#${magic:i:2} ))
+                    m=${mask:i:2}
+                    m=$(( 16#${m:-ff} ))
+                    [ $(( b & m )) -eq $(( g & m )) ] || continue 2
+                done
+                echo "${f##*/}"
+                return 0
+            done
+            return 1
+        }
+        if [ "$(uname -m)" = "aarch64" ]; then
+            case "${NATIVE_ARM32}" in
+            yes|auto)
+                # Put back the host's qemu-arm handler if this step fails.
+                trap 'sudo update-binfmts --import qemu-arm || echo "warning: could not import qemu-arm"' EXIT
+                # Remove the host's qemu-arm handler, if any, so that the
+                # probe below and the image run on the CPU itself.
+                sudo update-binfmts --unimport qemu-arm || echo "warning: could not unimport qemu-arm"
+                # Minimal static 32-bit arm program that calls exit(0).
+                # In TMPDIR, which may be executable when /tmp is noexec. The
+                # file name has no dot, so no extension handler matches it.
+                probe=$(mktemp "${TMPDIR:-/tmp}/arm-runner-probe-XXXXXX")
+                # Static 32-bit Arm program that calls exit(0), built from
+                # arm-32-probe/probe.s (see the Makefile there).
+                cp "${{ github.action_path }}/arm-32-probe/probe" "${probe}"
+                chmod +x "${probe}"
+                if handler=$(binfmt_handler_for "${probe}"); then
+                    echo "binfmt handler ${handler} would run 32-bit arm binaries, cannot check native support"
+                    native_arm=unavailable
+                elif "${probe}"; then
+                    echo "This host runs 32-bit arm natively, not registering qemu-arm"
+                    register_arm=no
+                    native_arm=yes
+                else
+                    native_arm=unavailable
+                fi
+                rm -f "${probe}"
+                if [ "${native_arm}" = "unavailable" ]; then
+                    echo "This host cannot run 32-bit arm natively, using qemu-arm for 32-bit images"
+                    sudo update-binfmts --import qemu-arm || echo "warning: could not import qemu-arm"
+                fi
+            ;;
+            no)
+            ;;
+            *)
+                echo "::error::Invalid native_arm32 value: ${NATIVE_ARM32} (expected no, yes or auto)"
+                exit 1
+            ;;
+            esac
+        fi
+        echo "register_arm=${register_arm}" >> "${GITHUB_OUTPUT}"
+        echo "register_aarch64=${register_aarch64}" >> "${GITHUB_OUTPUT}"
+        echo "native_arm=${native_arm}" >> "${GITHUB_OUTPUT}"
+        # From here, the Restore qemu wrapper step restores qemu-arm.
+        trap - EXIT
         if [ "${register_arm}" = "yes" ]; then
             sudo gcc -static ${GITHUB_ACTION_PATH}/qemu-wrapper.c -DQEMU_CPU=${arm_cpu} -O3 -s -o /usr/bin/qemu-arm-static0
             sudo update-binfmts --unimport qemu-arm || echo "warning: could not unimport qemu-arm"
@@ -210,6 +294,8 @@ runs:
       shell: bash
     - name: Run commands
       id: runcmd
+      env:
+        NATIVE_ARM32: ${{ inputs.native_arm32 }}
       run: |
         case "${{ inputs.debug }}" in
         yes|true)
@@ -249,18 +335,77 @@ runs:
         else
             user_opt=""
         fi
+        # With native_arm32, run 32-bit images with the linux32 personality,
+        # so that uname -m reports armv8l rather than aarch64.
+        linux32=""
+        native_arm="${{ steps.qemu_wrapper.outputs.native_arm }}"
+        if [ "${native_arm}" = "yes" ] || [ "${native_arm}" = "unavailable" ]; then
+            # Resolve path $2 inside image root $1, following symlinks (also
+            # absolute ones and in parent directories) without leaving the
+            # image. Prints the host path, or fails after too many links.
+            resolve_in_image() {
+                local root="$1" rest="${2#/}" out="" comp link hops=0
+                while [ -n "${rest}" ]; do
+                    comp="${rest%%/*}"
+                    if [ "${comp}" = "${rest}" ]; then rest=""; else rest="${rest#*/}"; fi
+                    case "${comp}" in
+                    ""|.) continue ;;
+                    ..) out="${out%/*}"; continue ;;
+                    esac
+                    if sudo test -L "${root}${out}/${comp}"; then
+                        hops=$(( hops + 1 ))
+                        [ "${hops}" -le 40 ] || return 1
+                        link=$(sudo readlink "${root}${out}/${comp}")
+                        case "${link}" in /*) out="" ;; esac
+                        rest="${link#/}${rest:+/${rest}}"
+                    else
+                        out="${out}/${comp}"
+                    fi
+                done
+                echo "${root}${out}"
+            }
+            # ELF class of the image: 01 for 32 bits, 02 for 64 bits.
+            elf_class=""
+            for elf_path in /usr/bin/true /bin/true /usr/bin/env /bin/sh /bin/busybox /usr/bin/busybox /bin/toybox /usr/bin/toybox; do
+                elf_file=$(resolve_in_image "${{ steps.mount_image.outputs.mount }}" "${elf_path}") || continue
+                if sudo test -f "${elf_file}"; then
+                    elf_header=$(sudo od -An -tx1 -N5 "${elf_file}" 2>/dev/null | tr -d ' \n' || true)
+                    case "${elf_header}" in
+                    7f454c4601|7f454c4602)
+                        elf_class=${elf_header:8:2}
+                        break
+                    ;;
+                    esac
+                fi
+            done
+            if [ "${elf_class}" != "01" ] && [ "${elf_class}" != "02" ]; then
+                if [ "${native_arm}" = "unavailable" ] && [ "${NATIVE_ARM32}" = "yes" ]; then
+                    echo "::error::native_arm32 is yes, this host cannot run 32-bit arm binaries natively, and the image architecture could not be determined"
+                    exit 1
+                fi
+                echo "::warning::Could not determine if the image is 32 or 64 bits, not changing the personality for native_arm32"
+            fi
+            if [ "${elf_class}" = "01" ]; then
+                if [ "${native_arm}" = "yes" ]; then
+                    linux32="setarch linux32"
+                elif [ "${NATIVE_ARM32}" = "yes" ]; then
+                    echo "::error::native_arm32 is yes but this host cannot run 32-bit arm binaries natively"
+                    exit 1
+                fi
+            fi
+        fi
         shell_package=${{ inputs.shell_package }}
         [ -x ${{ steps.mount_image.outputs.mount }}/${shell} ] || \
-        shell_path=$(sudo chroot ${{ steps.mount_image.outputs.mount }} /bin/sh -c "command -v ${shell}") || \
+        shell_path=$(sudo ${linux32} chroot ${{ steps.mount_image.outputs.mount }} /bin/sh -c "command -v ${shell}") || \
         case ${shell} in
         bash|sh)
             :
         ;;
         *)
-            sudo chroot ${{ steps.mount_image.outputs.mount }} sudo apt-get install -y ${shell_package:-${shell##*/}}
+            sudo ${linux32} chroot ${{ steps.mount_image.outputs.mount }} sudo apt-get install -y ${shell_package:-${shell##*/}}
         ;;
         esac
-        shell_path=${shell_path:-$(sudo chroot ${{ steps.mount_image.outputs.mount }} /bin/sh -c "command -v ${shell}")}
+        shell_path=${shell_path:-$(sudo ${linux32} chroot ${{ steps.mount_image.outputs.mount }} /bin/sh -c "command -v ${shell}")}
         sudo mkdir -p $(dirname ${{ steps.mount_image.outputs.mount }}${repository_path})
         case ${{ inputs.bind_mount_repository }} in
         yes|true)
@@ -318,9 +463,9 @@ runs:
         sudo_preserve_env="--preserve-env=$(compgen -e | paste -sd, -)"
         if [ "${{ inputs.use_systemd_nspawn }}x" != "x" -a "${{ inputs.use_systemd_nspawn }}x" != "nox" ]; then
             sudo apt-get install -y systemd-container
-            sudo "${sudo_preserve_env}" systemd-nspawn ${user_opt} -q -a --bind=${script_dir}:${chroot_script_dir} -D ${{ steps.mount_image.outputs.mount }} ${{ inputs.systemd_nspawn_options }} ${shell_path} ${shell_opts} ${chroot_script_dir}/commands.sh
+            sudo "${sudo_preserve_env}" ${linux32} systemd-nspawn ${user_opt} -q -a --bind=${script_dir}:${chroot_script_dir} -D ${{ steps.mount_image.outputs.mount }} ${{ inputs.systemd_nspawn_options }} ${shell_path} ${shell_opts} ${chroot_script_dir}/commands.sh
         else
-            sudo "${sudo_preserve_env}" chroot ${user_opt} ${{ steps.mount_image.outputs.mount }} ${shell_path} ${shell_opts} ${chroot_script_dir}/commands.sh
+            sudo "${sudo_preserve_env}" ${linux32} chroot ${user_opt} ${{ steps.mount_image.outputs.mount }} ${shell_path} ${shell_opts} ${chroot_script_dir}/commands.sh
         fi
         rc=$?
         [ -f ${script_dir}/github_env.sh ] && \
@@ -375,20 +520,11 @@ runs:
       if: always()
       shell: bash
       run: |
-        case "$(uname -m)" in
-        aarch64)
-            register_arm=yes
-            register_aarch64=no
-        ;;
-        armv6l|armv7l)
-            register_arm=no
-            register_aarch64=no
-        ;;
-        *)
-            register_arm=yes
-            register_aarch64=yes
-        ;;
-        esac
+        register_arm="${{ steps.qemu_wrapper.outputs.register_arm }}"
+        register_aarch64="${{ steps.qemu_wrapper.outputs.register_aarch64 }}"
+        if [ "${{ steps.qemu_wrapper.outputs.native_arm }}" = "yes" ]; then
+            sudo update-binfmts --import qemu-arm || echo "warning: could not import qemu-arm"
+        fi
         if [ "${register_arm}" = "yes" ]; then
             sudo update-binfmts --package arm-runner-action --remove arm-runner-action-qemu-arm /usr/bin/qemu-arm-static0
             sudo update-binfmts --package arm-runner-action --remove arm-runner-action-qemu-arm1 /usr/bin/qemu-arm-static0
