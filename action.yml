@@ -222,7 +222,9 @@ runs:
                 # In TMPDIR, which may be executable when /tmp is noexec. The
                 # file name has no dot, so no extension handler matches it.
                 probe=$(mktemp "${TMPDIR:-/tmp}/arm-runner-probe-XXXXXX")
-                printf '\x7f\x45\x4c\x46\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x28\x00\x01\x00\x00\x00\x54\x00\x01\x00\x34\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x05\x34\x00\x20\x00\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x01\x00\x60\x00\x00\x00\x60\x00\x00\x00\x05\x00\x00\x00\x00\x10\x00\x00\x00\x00\xa0\xe3\x01\x70\xa0\xe3\x00\x00\x00\xef' > "${probe}"
+                # Static 32-bit Arm program that calls exit(0), built from
+                # arm-32-probe/probe.s (see the Makefile there).
+                cp "${{ github.action_path }}/arm-32-probe/probe" "${probe}"
                 chmod +x "${probe}"
                 if handler=$(binfmt_handler_for "${probe}"); then
                     echo "binfmt handler ${handler} would run 32-bit arm binaries, cannot check native support"
